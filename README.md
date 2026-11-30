@@ -50,6 +50,7 @@ Every script prints the environment it loaded first. Give each environment its o
 | `check.sh` | Read-only status: queries running, connector tasks, number of documents by severity and service, rejected documents |
 | `load-data.sh real \| test \| week \| aspnet \| python` | Sends sample payloads to `OTEL_SAMPLE_TOPIC` and prints how many documents to expect |
 | `reset.sh` | Removes what `setup.sh` created |
+| `telegram-notify.sh [run \| test \| chat-id]` | Sends the ERROR/FATAL documents to a Telegram chat (see below) |
 | `ksql/otel-logs.sql` | The ksqlDB streams |
 | `gen_otel_logs.py` | Generates `data/otel-logs-week.jsonl` (see below) |
 | `data/container-id.json`, `data/deployment-env.json` | Real payloads: Java and .NET. They contain only INFO records, so they produce 0 documents |
@@ -115,6 +116,23 @@ ksqlDB can unpack only one array per step, and cannot filter on what it unpacked
   `--end 2026-11-20T07:00:00` sets another end time (UTC). Avoid future dates: Kibana ranges like "Last 7 days" end at now and would hide those logs.
 
 Each load adds documents. Loading the same file twice gives every document twice, because each Kafka message gets a new offset, so a new id.
+
+## Telegram alerts
+`telegram-notify.sh` reads the topic the sink reads (`otel-logs-error` + suffix) and posts each document to a Telegram chat:
+severity, service, environment, time, host, message, exception and trace id. It is a separate consumer (group
+`telegram-notify` + suffix), so Elasticsearch gets every document whether it runs or not.
+1. In Telegram, ask @BotFather for a bot (`/newbot`) and put the token in `TELEGRAM_BOT_TOKEN`.
+   For a group, add the bot to the group and post a message there. For a private chat, send the bot a message.
+2. `./telegram-notify.sh --env dev chat-id` lists the chat ids. Put the one you want in `TELEGRAM_CHAT_ID`.
+3. `./telegram-notify.sh --env dev test` sends one test message.
+4. `./telegram-notify.sh --env dev` forwards until you stop it. Keep it running, e.g. under `nohup`, systemd or `docker run --restart`.
+   On its first start it sends only new documents. After that it continues where it stopped.
+
+Documents that arrive within `TELEGRAM_BATCH_SECONDS` (default 10) go into one message. That message shows up to
+`TELEGRAM_MAX_PER_MESSAGE` of them and counts the rest, so during an incident Telegram's limit of about 20 messages a minute
+per group is not reached. `TELEGRAM_MIN_SEVERITY=FATAL` and `TELEGRAM_ENVIRONMENTS='prod'` cut the volume further.
+If the script stops between reading a document and sending it, that document can be skipped, because the consumer saves its position every few seconds.
+Elasticsearch still has it. To get messages for older documents, reset the group's offsets with `kafka-consumer-groups`.
 
 ## Troubleshooting
 | Symptom | Cause / fix |
