@@ -23,3 +23,18 @@ __pycache__/
 connector-config.*.json
 dry-run/
 dry-run-*/
+
+# Dashboard backups made by kibana-dashboard.sh push
+kibana/backups/
+
+# telegram-notify.sh / kibana-data-views.sh logs and pid files
+*.log
+*.pid
+
+# Sink connector configs from ./sink-config.sh: they hold the Elasticsearch password (*.masked.json do not)
+sink.json
+sink.*.json
+!sink.*.masked.json
+
+# Sent log of telegram-notify.sh (copies of the alert texts)
+telegram-sent.*.jsonl

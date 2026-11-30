@@ -19,7 +19,8 @@ esac
 : "${KSQL_URL:?set KSQL_URL in $ENV_FILE}" "${CONNECT_URL:?set CONNECT_URL in $ENV_FILE}" "${ES_URL:?set ES_URL in $ENV_FILE}"
 : "${ES_SINK_USER:?set ES_SINK_USER in $ENV_FILE}" "${ES_SINK_PASSWORD:?set ES_SINK_PASSWORD in $ENV_FILE}"
 : "${OTEL_TOPIC:?set OTEL_TOPIC in $ENV_FILE (the Kafka topic OTel writes its logs to)}"
-PARTITIONS="${PARTITIONS:-3}"; REPLICAS="${REPLICAS:-1}"; ES_SINK_URL="${ES_SINK_URL:-$ES_URL}"
+. ./sink-config.sh   # sink_prepare / sink_config: the sink connector config, shared with ./sink-config.sh --env NAME
+sink_prepare
 . ./names.sh
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 
@@ -91,7 +92,7 @@ ksql() {
   echo "  FAILED: HTTP $code" >&2; jq -r '.message // .' "$TMP/out" >&2 2>/dev/null || head -c 800 "$TMP/out" >&2; return 1
 }
 
-echo "== 1/6 Checking the services"
+echo "== 1/7 Checking the services"
 bad() { echo "  $1 ($2) did not answer like $1. $3" >&2; exit 1; }
 call "${KSQL_AUTH:-}" GET "$KSQL_URL/info"
 v=$(jq -er '.KsqlServerInfo.version' "$TMP/out" 2>/dev/null) || bad ksqlDB "$KSQL_URL" "Check KSQL_URL (usually port 8088) and KSQL_AUTH."
@@ -103,6 +104,15 @@ call "${CONNECT_AUTH:-}" GET "$CONNECT_URL/connector-plugins"
 jq -e '.[] | select(.class | test("ElasticsearchSinkConnector"))' "$TMP/out" >/dev/null \
   || { echo "  The Confluent Elasticsearch sink plugin is not installed on this Connect cluster." >&2; exit 1; }
 echo "  Elasticsearch sink plugin found"
+if [ "$SPLIT_MODE" = connect ]; then
+  [ -n "$SHARED_CONNECTOR" ] && { echo "  SPLIT_BY_SERVICE=connect adds transforms to the sink, so it needs a connector of its own: set EXISTING_CONNECTOR='' or SPLIT_BY_SERVICE=pipeline." >&2; exit 1; }
+  call "${CONNECT_AUTH:-}" GET "$CONNECT_URL/connector-plugins?connectorsOnly=false"
+  jq -e --arg c "$EXTRACT_TOPIC_CLASS" '.[] | select(.class == $c)' "$TMP/out" >/dev/null || {
+    echo "  SPLIT_BY_SERVICE=connect needs $EXTRACT_TOPIC_CLASS, which is not installed on this Connect cluster." >&2
+    echo "  Install it on every worker and restart them:  confluent-hub install --no-prompt confluentinc/connect-transforms:latest" >&2
+    echo "  Or set SPLIT_BY_SERVICE=pipeline in $ENV_FILE (the split then happens in Elasticsearch)." >&2; exit 1; }
+  echo "  ExtractTopic transform found (SPLIT_BY_SERVICE=connect)"
+fi
 call "${ES_AUTH:-}" GET "$ES_URL/"
 v=$(jq -er '.version.number' "$TMP/out" 2>/dev/null) || bad Elasticsearch "$ES_URL" "ES_URL must be Elasticsearch (usually port 9200), not Kibana (5601). Check ES_AUTH too."
 major=${v%%.*}; minor=${v#*.}; minor=${minor%%.*}
@@ -111,14 +121,18 @@ if [ "$major" -lt 8 ] || { [ "$major" = 8 ] && [ "$minor" -lt 3 ]; }; then
 fi
 echo "  Elasticsearch ok: $v"
 
-echo "== 2/6 Elasticsearch index template $INDEX"
-# resource and attributes use "subobjects": false so keys like "deployment.environment" and
+echo "== 2/7 Elasticsearch: one index per service ($SERVICE_INDEX_PREFIX<service>)"
+# SPLIT_BY_SERVICE=pipeline: the sink writes every document to $INDEX. Its default ingest pipeline moves each one on to
+# $INDEX-<service> (service_name in lower case, other characters as '-'), so every service has its own index and data view.
+# SPLIT_BY_SERVICE=connect: the sink writes straight to $INDEX-<service> (see step 5). The pipeline is still set up, as a
+# fallback for anything that does arrive in $INDEX (and for moving documents from before the split).
+# A service seen for the first time gets its index on its first document; nothing has to be set up for it.
+# Mappings: resource and attributes use "subobjects": false so keys like "deployment.environment" and
 # "deployment.environment.name" can live side by side (normally they clash and the document is rejected).
-# The pattern is the exact index name, so copies with other suffixes never match each other's template.
+# They sit in a component template that both index templates use. The patterns are $INDEX and $INDEX-*:
+# the suffix has no '-', so copies with other suffixes never match each other's templates.
 cat > "$TMP/tpl.json" <<JSON
 {
-  "index_patterns": ["$INDEX"],
-  "priority": 200,
   "template": { "mappings": {
     "dynamic_templates": [
       { "resource_strings":   { "path_match": "resource.*",   "mapping": { "type": "keyword", "ignore_above": 1024 } } },
@@ -148,9 +162,69 @@ cat > "$TMP/tpl.json" <<JSON
     } } }
 }
 JSON
-CALL_LABEL=es-index-template call "${ES_AUTH:-}" PUT "$ES_URL/_index_template/$INDEX" "$TMP/tpl.json"; did "template applied"
+CALL_LABEL=es-mappings-template call "${ES_AUTH:-}" PUT "$ES_URL/_component_template/$MAPPINGS_TEMPLATE" "$TMP/tpl.json"
+did "mappings: component template $MAPPINGS_TEMPLATE"
 
-echo "== 3/6 ksqlDB streams (suffix='$SFX', source topic=$OTEL_TOPIC, partitions=$PARTITIONS, replicas=$REPLICAS)"
+# The pipeline leaves documents already in a per-service index alone, so it can never route twice.
+# If the script fails, the document still gets an index of its own ($INDEX-unknown) and says why in routing_error.
+read -r -d '' ROUTE_SCRIPT <<'PAINLESS' || true
+if (ctx._index != null && ctx._index.startsWith(params.prefix)) { return; }
+String s = ctx.service_name == null ? '' : ctx.service_name.toString().toLowerCase();
+s = /[^a-z0-9_-]+/.matcher(s).replaceAll('-');
+s = /^[-_]+|[-_]+$/.matcher(s).replaceAll('');
+if (s.length() > 100) { s = s.substring(0, 100); }
+if (s.isEmpty()) { s = 'unknown'; }
+ctx._index = params.prefix + s;
+PAINLESS
+jq -n --arg src "$ROUTE_SCRIPT" --arg prefix "$SERVICE_INDEX_PREFIX" '{
+  description: "OTel error logs: one index per service (\($prefix)<service_name>)",
+  processors: [
+    { script: { lang: "painless", source: $src, params: { prefix: $prefix } } },
+    { remove: { field: "es_index", ignore_missing: true } }
+  ],
+  on_failure: [
+    { set: { field: "routing_error", value: "{{ _ingest.on_failure_message }}" } },
+    { set: { field: "_index", value: ($prefix + "unknown") } }
+  ]
+}' > "$TMP/pipeline.json"
+CALL_LABEL=es-route-pipeline call "${ES_AUTH:-}" PUT "$ES_URL/_ingest/pipeline/$PIPELINE" "$TMP/pipeline.json"
+did "ingest pipeline $PIPELINE"
+
+jq -n --arg i "$INDEX" --arg c "$MAPPINGS_TEMPLATE" --arg p "$PIPELINE" \
+  '{index_patterns: [$i], priority: 200, composed_of: [$c], template: {settings: {"index.default_pipeline": $p}}}' > "$TMP/tpl-base.json"
+CALL_LABEL=es-index-template call "${ES_AUTH:-}" PUT "$ES_URL/_index_template/$INDEX" "$TMP/tpl-base.json"
+did "index template $INDEX (uses $PIPELINE)"
+jq -n --arg i "$SERVICE_INDEX_PREFIX*" --arg c "$MAPPINGS_TEMPLATE" \
+  '{index_patterns: [$i], priority: 200, composed_of: [$c]}' > "$TMP/tpl-svc.json"
+CALL_LABEL=es-service-index-template call "${ES_AUTH:-}" PUT "$ES_URL/_index_template/$SERVICE_TEMPLATE" "$TMP/tpl-svc.json"
+did "index template $SERVICE_TEMPLATE ($SERVICE_INDEX_PREFIX*)"
+
+# A template only applies to new indices. If $INDEX exists already (from an earlier setup), give it the pipeline too,
+# then move its documents to the per-service indices. Document ids are kept, so this is safe to rerun.
+code=$(req "${ES_AUTH:-}" -o "$TMP/count.json" -w '%{http_code}' "$ES_URL/$INDEX/_count") || code=000
+if [ "$code" = 200 ]; then
+  n=$(jq -r '.count // 0' "$TMP/count.json")
+  jq -n --arg p "$PIPELINE" '{"index.default_pipeline": $p}' > "$TMP/settings.json"
+  CALL_LABEL=es-index-settings call "${ES_AUTH:-}" PUT "$ES_URL/$INDEX/_settings" "$TMP/settings.json"
+  did "existing index $INDEX now uses $PIPELINE"
+  if [ "$n" -gt 0 ]; then
+    echo "  $INDEX holds $n document(s) from before the split: moving them to the per-service indices"
+    # The pipeline gives every document its service index, so $REROUTE_INDEX only names the target and is never created.
+    jq -n --arg s "$INDEX" --arg d "$REROUTE_INDEX" --arg p "$PIPELINE" '{source: {index: $s}, dest: {index: $d, pipeline: $p}}' > "$TMP/reindex.json"
+    CALL_LABEL=es-move-existing-documents call "${ES_AUTH:-}" POST "$ES_URL/_reindex?wait_for_completion=true&refresh=true" "$TMP/reindex.json"
+    if [ "$DRY" = 0 ]; then
+      jq -e --argjson n "$n" '(.failures | length) == 0 and (.created + .updated) == .total and .total >= $n' "$TMP/out" >/dev/null || {
+        echo "  Not all documents were copied, so none are removed from $INDEX:" >&2; jq -c '{total, created, updated, failures: (.failures[:3])}' "$TMP/out" >&2; exit 1; }
+      echo "  copied $(jq -r '.created + .updated' "$TMP/out") document(s)"
+    fi
+    # New documents no longer stay in $INDEX (its pipeline moves them), so everything left in it is a copied one.
+    echo '{"query": {"match_all": {}}}' > "$TMP/all.json"
+    CALL_LABEL=es-remove-copied-documents call "${ES_AUTH:-}" POST "$ES_URL/$INDEX/_delete_by_query?conflicts=proceed&refresh=true" "$TMP/all.json"
+    did "removed the copied documents from $INDEX"
+  fi
+fi
+
+echo "== 3/7 ksqlDB streams (suffix='$SFX', source topic=$OTEL_TOPIC, partitions=$PARTITIONS, replicas=$REPLICAS)"
 echo 'SHOW TOPICS;' > "$TMP/st.sql"; ksql "$TMP/st.sql"; cp "$TMP/out" "$TMP/topics.json"
 has_topic() { jq -e --arg t "$1" '.[0].topics[]? | select(.name == $t)' "$TMP/topics.json" >/dev/null; }
 # An existing topic keeps its partitions; a missing one is created by ksqlDB (otherwise CREATE STREAM fails).
@@ -184,10 +258,28 @@ if ksql "$TMP/d.sql" 2>/dev/null; then
 fi
 sed -e "s/__OTEL_TOPIC__/$OTEL_TOPIC/g" -e "s/__PARTITIONS__/$PARTITIONS/g" -e "s/__REPLICAS__/$REPLICAS/g" \
     -e "s/__RAW_TOPIC_OPTS__/$RAW_OPTS/g" -e "s/__SFX__/$SFX/g" ksql/otel-logs.sql > "$TMP/pipeline.sql"
-ksql_change "$TMP/pipeline.sql" ksql-pipeline-streams earliest
-did "statements applied"
+# When every stream exists already, send nothing: ksqlDB 7.x rejects CREATE STREAM IF NOT EXISTS ... AS SELECT for a stream
+# that an INSERT INTO query also writes to (the sample feed does), with "REPLACE ... multiple queries writing into it".
+missing=$(jq -r --arg want "$(printf '%s ' $RAW_STREAM $STREAMS | tr a-z A-Z)" \
+  '[.[0].streams[]?.name] as $have | $want | split(" ") | map(select(. as $s | $s != "" and ($have | index($s) | not))) | join(" ")' "$TMP/streams.json")
+if [ -z "$missing" ]; then
+  echo "  all streams exist already: nothing to send"
+  # Streams from before es_index existed: replace only the last stage, adding that column at the end (the one change
+  # ksqlDB allows on a running stream; the query keeps its offsets). Nothing else is touched, so the sample feed stays.
+  echo "DESCRIBE ${STREAMS%% *};" > "$TMP/d2.sql"; ksql "$TMP/d2.sql"
+  if ! jq -e '[.[0].sourceDescription.fields[]?.name | ascii_downcase] | index("es_index")' "$TMP/out" >/dev/null; then
+    awk -v s="CREATE STREAM IF NOT EXISTS ${STREAMS%% *}" '$0 == s {on=1} on {print} on && /^EMIT CHANGES;$/ {exit}' "$TMP/pipeline.sql" \
+      | sed '1s/^CREATE STREAM IF NOT EXISTS /CREATE OR REPLACE STREAM /' > "$TMP/replace.sql"
+    grep -q '^CREATE OR REPLACE STREAM' "$TMP/replace.sql" || { echo "  could not find the statement for ${STREAMS%% *}" >&2; exit 1; }
+    ksql_change "$TMP/replace.sql" ksql-add-es-index-column
+    did "${STREAMS%% *}: added column es_index (the per-service index name)"
+  fi
+else
+  ksql_change "$TMP/pipeline.sql" ksql-pipeline-streams earliest
+  did "statements applied (were missing: $missing)"
+fi
 
-echo "== 4/6 Sample feed"
+echo "== 4/7 Sample feed"
 # Optional second source with the same schema, fed into the same chain at the resource stream.
 # Everything after that (filter, flattening, sink, index) is shared with the real logs.
 if [ -z "$SAMPLE_TOPIC" ]; then
@@ -212,7 +304,7 @@ else
   fi
 fi
 
-echo "== 5/6 Elasticsearch sink connector $CONNECTOR"
+echo "== 5/7 Elasticsearch sink connector $CONNECTOR"
 if [ -n "$SHARED_CONNECTOR" ]; then
   # Use an existing connector: add OUT_TOPIC to its topics and keep every other setting as it is.
   # The current config comes from EXISTING_CONNECTOR_CONFIG (a saved copy) when set, otherwise from Connect.
@@ -279,49 +371,43 @@ if [ -n "$SHARED_CONNECTOR" ]; then
     did "added $OUT_TOPIC to the topics of $CONNECTOR (now: $(jq -r .topics "$TMP/sink.json"))"
   fi
 else
-# key.ignore=true: document id = topic+partition+offset, so a replay of the same topic overwrites instead of duplicating.
-# ES_SINK_TRUSTSTORE set = connect over SSL with that truststore (a path on the Connect workers, e.g. for a self-signed ES cert).
-jq -n --arg topic "$OUT_TOPIC" --arg dlq "$DLQ_TOPIC" --arg url "$ES_SINK_URL" --arg user "$ES_SINK_USER" --arg pass "$ES_SINK_PASSWORD" --arg rf "$REPLICAS" --arg tasks "$PARTITIONS" \
-  --arg ts "${ES_SINK_TRUSTSTORE:-}" --arg tspass "${ES_SINK_TRUSTSTORE_PASSWORD:-}" --arg tstype "${ES_SINK_TRUSTSTORE_TYPE:-JKS}" '{
-  "connector.class": "io.confluent.connect.elasticsearch.ElasticsearchSinkConnector",
-  "tasks.max": $tasks,
-  "topics": $topic,
-  "connection.url": $url,
-  "connection.username": $user,
-  "connection.password": $pass,
-  "key.ignore": "true",
-  "schema.ignore": "true",
-  "key.converter": "org.apache.kafka.connect.storage.StringConverter",
-  "value.converter": "org.apache.kafka.connect.json.JsonConverter",
-  "value.converter.schemas.enable": "false",
-  "errors.tolerance": "all",
-  "errors.log.enable": "true",
-  "behavior.on.malformed.documents": "warn",
-  "errors.deadletterqueue.topic.name": $dlq,
-  "errors.deadletterqueue.topic.replication.factor": $rf,
-  "errors.deadletterqueue.context.headers.enable": "true"
-} + (if $ts == "" then {} else {
-  "elastic.security.protocol": "SSL",
-  "elastic.https.ssl.truststore.location": $ts,
-  "elastic.https.ssl.truststore.password": $tspass,
-  "elastic.https.ssl.truststore.type": $tstype
-} end)' > "$TMP/sink.json"
+sink_config > "$TMP/sink.json"   # sink-config.sh
 CALL_LABEL=connect-create-connector call "${CONNECT_AUTH:-}" PUT "$CONNECT_URL/connectors/$CONNECTOR/config" "$TMP/sink.json"
-did "connector $CONNECTOR created or updated"
+did "connector $CONNECTOR created or updated (split by service: $SPLIT_MODE)"
 fi
 
 if [ "$DRY" = 1 ]; then
-  echo "== 6/6 Status: skipped in a dry run"
+  [ "${TELEGRAM_SENDER:-script}" = connector ] && echo "== Telegram connector: skipped in a dry run (would run ./telegram-connector.sh setup)"
+  echo "== 6/7 Kibana data views: skipped in a dry run (would run ./kibana-data-views.sh)"
+  echo "== 7/7 Status: skipped in a dry run"
   echo
   echo "Dry run done: nothing was changed. $STEP request(s) would change something; review them in:"
   echo "  $PLAN/commands.sh   (the curl commands, in order)"
   ls "$PLAN" | grep -v '^commands.sh$' | sed "s|^|  $PLAN/|"
   exit 0
 fi
-echo "== 6/6 Status"
+if [ "${TELEGRAM_SENDER:-script}" = connector ]; then
+  echo "== Telegram connector (TELEGRAM_SENDER=connector)"
+  OTEL_ENV="$ENV_NAME" ./telegram-connector.sh setup || echo "  Telegram connector not set up: see above. The rest of the setup is done." >&2
+fi
+echo "== 6/7 Kibana data views"
+# OTEL_ENV passes this run's environment on: the child scripts would otherwise load plain .env.
+KIBANA_OK=1
+if [ -z "${KIBANA_URL:-}" ]; then
+  KIBANA_OK=0; echo "  KIBANA_URL is empty in $ENV_FILE: skipped"
+else
+  OTEL_ENV="$ENV_NAME" ./kibana-data-views.sh || { KIBANA_OK=0; echo "  data views not (all) created: see above. The rest of the setup is done." >&2; }
+fi
+echo "== 7/7 Status"
 sleep 5
-./check.sh --quiet || true
+OTEL_ENV="$ENV_NAME" ./check.sh --quiet || true
 echo
 echo "Done."
 [ -n "$SAMPLE_TOPIC" ] && echo "Test it: ./load-data.sh test   (4 documents)   or   ./load-data.sh week"
-echo "Kibana: create a data view '$INDEX' with time field '@timestamp'."
+echo "Each service gets its own index ($SERVICE_INDEX_PREFIX<service>) with its first document."
+if [ "$KIBANA_OK" = 1 ]; then
+  echo "Kibana: data views for all services and for each one. New services get theirs from ./kibana-data-views.sh"
+  echo "  (run it from cron, or keep './kibana-data-views.sh${ENV_NAME:+ --env $ENV_NAME} --watch' running)."
+else
+  echo "Kibana: set KIBANA_URL / KIBANA_AUTH in $ENV_FILE, then run ./kibana-data-views.sh${ENV_NAME:+ --env $ENV_NAME}."
+fi

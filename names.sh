@@ -5,7 +5,20 @@ SFX="${NAME_SUFFIX:-}"
 case "$SFX" in *[!a-z0-9_]*) echo "NAME_SUFFIX may contain only a-z, 0-9 and _ (got '$SFX')." >&2; exit 1 ;; esac
 SFX_UP="$(printf '%s' "$SFX" | tr '[:lower:]' '[:upper:]')"
 
-INDEX="otel-logs-error$SFX"                    # Elasticsearch index, and the name of its index template
+INDEX="otel-logs-error$SFX"                    # Elasticsearch index the sink writes to, and the name of its index template.
+                                               # Its ingest pipeline moves each document on to one index per service:
+SERVICE_INDEX_PREFIX="$INDEX-"                 #   $INDEX-<service>, e.g. otel-logs-error_dev-payment-api
+# Who moves each document to its service's index (both give the same index names):
+#   pipeline  the ingest pipeline of $INDEX, in Elasticsearch (default; needs no extra Connect plugin)
+#   connect   the sink connector itself: ExtractTopic renames each record's topic to its es_index field
+#             (needs Confluent's connect-transforms plugin on every Connect worker)
+SPLIT_MODE="${SPLIT_BY_SERVICE:-pipeline}"
+case "$SPLIT_MODE" in pipeline|connect) ;; *) echo "SPLIT_BY_SERVICE must be pipeline or connect (got '$SPLIT_MODE')." >&2; exit 1 ;; esac
+EXTRACT_TOPIC_CLASS='io.confluent.connect.transforms.ExtractTopic$Value'
+SERVICE_TEMPLATE="otel-logs-error-services$SFX"   # index template for the per-service indices
+MAPPINGS_TEMPLATE="otel-logs-error-mappings$SFX"  # component template: the mappings both index templates share
+PIPELINE="otel-logs-error-route$SFX"           # ingest pipeline that picks the per-service index
+REROUTE_INDEX="otel-logs-reroute$SFX"          # target name setup.sh gives _reindex when it moves older documents (never created)
 # EXISTING_CONNECTOR (in .env) = use that sink instead of creating one: OUT_TOPIC is added to its topics, nothing else changes.
 SHARED_CONNECTOR="${EXISTING_CONNECTOR:-}"
 CONNECTOR="${SHARED_CONNECTOR:-es-sink-otel-logs-error$SFX}"   # Kafka Connect sink (its consumer group is connect-<this>)

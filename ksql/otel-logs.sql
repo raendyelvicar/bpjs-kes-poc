@@ -103,6 +103,12 @@ SELECT
     TRANSFORM(rec->`attributes`, a => REPLACE(a->`key`, '.', '_')),
     TRANSFORM(rec->`attributes`, a => COALESCE(a->`value`->`stringValue`, a->`value`->`intValue`,
       a->`value`->`doubleValue`, a->`value`->`boolValue`, a->`value`->`arrayValue`, a->`value`->`kvlistValue`))
-  ) AS `attributes`
+  ) AS `attributes`,
+  -- The per-service index for this document: otel-logs-error<suffix>-<service_name in lower case, other characters as '->.
+  -- With SPLIT_BY_SERVICE=connect the sink's ExtractTopic transform renames the record's topic to it, so the sink writes to
+  -- that index, and then drops the field. Same rule as the ingest pipeline in setup.sh (which removes the field too).
+  -- Keep it the last column: ksqlDB can only add columns at the end when it replaces a running stream.
+  'otel-logs-error__SFX__-' + COALESCE(NULLIF(SUBSTRING(REGEXP_REPLACE(REGEXP_REPLACE(
+    LCASE(COALESCE(resource_attrs['service.name'], '')), '[^a-z0-9_-]+', '-'), '^[-_]+|[-_]+$', ''), 1, 100), ''), 'unknown') AS `es_index`
 FROM otel_logs_error_records__SFX__
 EMIT CHANGES;

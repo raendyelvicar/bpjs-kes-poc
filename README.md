@@ -1,7 +1,8 @@
 # OpenTelemetry error logs to Elasticsearch (ERROR and FATAL only)
 
 OTel apps write their logs to a Kafka topic as OTLP/JSON. This pipeline keeps only the ERROR and FATAL records,
-turns each one into a flat document and writes it to the Elasticsearch index `otel-logs-error` + `NAME_SUFFIX` (e.g. `otel-logs-error_dev`).
+turns each one into a flat document and writes it to Elasticsearch, in one index per service:
+`otel-logs-error` + `NAME_SUFFIX` + `-<service>` (e.g. `otel-logs-error_dev-payment-api`), each with its own Kibana data view.
 
 ```
 OTEL_TOPIC ─┐
@@ -23,7 +24,7 @@ cp .env.example .env          # fill in the URLs, logins and topic names
 ./load-data.sh test           # optional: sends 2 test payloads. Expected: 4 documents
 ./check.sh                    # shows the streams, queries, connector, document counts and rejected documents
 ```
-In Kibana, create a data view for the index (`otel-logs-error` + suffix, e.g. `otel-logs-error_dev`) with time field `@timestamp`.
+With `KIBANA_URL` set, `setup.sh` also creates the Kibana data views (see [One index per service](#one-index-per-service)).
 
 Remove everything with `./reset.sh` (or `./reset.sh --yes`). The OTel source topic is kept.
 
@@ -47,10 +48,15 @@ Every script prints the environment it loaded first. Give each environment its o
 | `env.sh` | Loads `.env.NAME` for `--env NAME` / `OTEL_ENV`, or `.env`. Used by every script |
 | `names.sh` | Every name the pipeline creates, built from `NAME_SUFFIX` |
 | `setup.sh` | Checks ksqlDB, Connect (and the plugin) and Elasticsearch (version). Then it creates the index template, the streams, the optional sample feed and the sink connector |
+| `sink-config.sh [--masked]` | The Elasticsearch sink connector config for one environment (`setup.sh` uses it too). Run on its own, writes `sink.<env>.json` to review or apply by hand; it holds the password, so it is gitignored (`--masked` writes a shareable copy) |
 | `check.sh` | Read-only status: queries running, connector tasks, number of documents by severity and service, rejected documents |
 | `load-data.sh real \| test \| week \| aspnet \| python` | Sends sample payloads to `OTEL_SAMPLE_TOPIC` and prints how many documents to expect |
 | `reset.sh` | Removes what `setup.sh` created |
+| `kibana-data-views.sh [--watch [SEC]]` | Creates the missing Kibana data views: all services, and one per service index |
+| `kibana-dashboard.sh pull \| diff \| push` | The "OTel Error Logs Report" dashboard as one file (`kibana/otel-error-logs-report.dashboard.json`), pushed to every environment. Needs Kibana 9 |
+| `kibana.sh` | Kibana login and requests (direct, or behind a password-protected proxy). Used by `kibana-data-views.sh` and `reset.sh` |
 | `telegram-notify.sh [run \| test \| chat-id]` | Sends the ERROR/FATAL documents to a Telegram chat (see below) |
+| `telegram-connector.sh setup \| status \| test \| remove` | Telegram alerts through Kafka Connect (`TELEGRAM_SENDER=connector`): the `ksql/telegram.sql` stream and the Aiven HTTP sink |
 | `ksql/otel-logs.sql` | The ksqlDB streams |
 | `gen_otel_logs.py` | Generates `data/otel-logs-week.jsonl` (see below) |
 | `data/container-id.json`, `data/deployment-env.json` | Real payloads: Java and .NET. They contain only INFO records, so they produce 0 documents |
@@ -65,7 +71,8 @@ Every name gets `NAME_SUFFIX` from `.env` at the end. With `NAME_SUFFIX='_dev'` 
 | ksqlDB streams (topics) | `otel_logs_raw_dev` (reads `OTEL_TOPIC`, which gets no suffix), `otel_logs_resource_dev` (`otel-logs-resource_dev`), `otel_logs_scope_dev` (`otel-logs-scope_dev`), `otel_logs_error_records_dev` (`otel-logs-error-records_dev`), `otel_logs_error_dev` (`otel-logs-error_dev`) |
 | Sample feed (only if `OTEL_SAMPLE_TOPIC` is set) | stream `otel_logs_sample_raw_dev` (topic `OTEL_SAMPLE_TOPIC` + suffix, e.g. `otlp_logs_sample_dev`) and an `INSERT INTO otel_logs_resource_dev` query |
 | Kafka Connect | connector `es-sink-otel-logs-error_dev` (consumer group `connect-es-sink-otel-logs-error_dev`), DLQ topic `otel-logs-error-dlq_dev` (not created when `EXISTING_CONNECTOR` is set, see below) |
-| Elasticsearch | index template and index `otel-logs-error_dev`. The template matches only that exact index name |
+| Elasticsearch | index `otel-logs-error_dev` (the sink writes here; it stays empty), one index per service `otel-logs-error_dev-<service>`, ingest pipeline `otel-logs-error-route_dev`, index templates `otel-logs-error_dev` and `otel-logs-error-services_dev` (`otel-logs-error_dev-*`), component template `otel-logs-error-mappings_dev` |
+| Kibana (only if `KIBANA_URL` is set) | data view `OTel errors (dev): all services` (id `otel-logs-error_dev`) and one `OTel errors (dev): <service>` per service index (id = index name) |
 
 All names are defined in one place, `names.sh`. `check.sh` and `reset.sh` act only on the names with your suffix,
 so other copies on the same cluster are never touched. The suffix may contain only `a-z`, `0-9` and `_`.
@@ -82,6 +89,64 @@ If the `CONNECT_AUTH` login may not read the connector (HTTP 403), save its conf
 to it. The file can be the plain config (`GET /connectors/<name>/config`), `{"name": ..., "config": {...}}`, or a `.properties` file.
 `setup.sh` writes the new config to `connector-config.<name>.json` (it holds the password, and `.gitignore` excludes it). If the
 login may not change the connector either, setup prints the `curl` command for someone who may.
+
+## One index per service
+The sink writes every document to `otel-logs-error` + suffix. That index's default ingest pipeline (`otel-logs-error-route` + suffix)
+moves each document on to `otel-logs-error` + suffix + `-<service>`: `service_name` in lower case, every other character than
+`a-z 0-9 _ -` replaced by `-` (`Notification.Api` -> `otel-logs-error_dev-notification-api`). A document without `service_name`
+goes to `...-unknown`. A new service gets its index with its first document: nothing in Kafka, ksqlDB or Connect changes.
+The documents are the same as before, `service_name` still holds the name as the app wrote it.
+
+Kibana does not create data views by itself. `kibana-data-views.sh` creates the missing ones (and never changes existing ones):
+- `OTel errors (<env>): all services`: every service together (pattern `otel-logs-error_dev,otel-logs-error_dev-*`).
+- `OTel errors (<env>): <service>` per service index. Pick it in Discover and you see that service only, with no filter.
+
+`setup.sh` runs it once. For services that appear later, run it again, from cron or with `--watch`:
+```bash
+./kibana-data-views.sh --env dev --watch 60      # keeps running, checks every 60 s
+*/5 * * * * cd /path/to/otel-error-logs && ./kibana-data-views.sh --env dev >> kibana-data-views.log 2>&1   # crontab
+```
+It needs `KIBANA_URL` and a login with the Data View Management privilege in `KIBANA_AUTH` (empty = `ES_AUTH`).
+If a proxy in front of Kibana asks for its own password first (a browser popup before Kibana's login page, e.g. Caddy
+`basic_auth`), put that login in `KIBANA_PROXY_AUTH`. The script then sends it to the proxy and logs in to Kibana with
+`KIBANA_AUTH` (an Elasticsearch user) separately. One request carries only one Basic login, so both cannot go in as `-u`.
+`KIBANA_SPACE` puts the data views in another Kibana space.
+
+### Two ways to split: `SPLIT_BY_SERVICE`
+Both give the same indices, documents and data views; only the place where the split happens differs.
+
+| | `pipeline` (default) | `connect` |
+|---|---|---|
+| Where | Elasticsearch: the ingest pipeline of `otel-logs-error` + suffix moves each document on | Kafka Connect: the sink writes straight to the service's index |
+| How | Painless script on `service_name` | ksqlDB adds `es_index` (the index name) to each record; the sink's `ExtractTopic$Value` transform renames the record's topic to it, the sink names the index after the topic, and `ReplaceField$Value` drops `es_index` |
+| Needs | nothing extra | Confluent's `connect-transforms` plugin on every Connect worker (`confluent-hub install confluentinc/connect-transforms:latest`, then restart the workers). `setup.sh` checks for it. A connector of its own (not with `EXISTING_CONNECTOR`) |
+
+With `connect`, the ingest pipeline is still set up as a fallback: a record without `es_index` keeps its topic, lands in the base
+index and is routed there. `check.sh` shows which way the connector really splits, and its committed offsets: they must keep growing
+as documents arrive. With `connect` the sink also gets `flush.synchronously=true`. Without it, every task stops with "Found a topic name ... that
+doesn't match assigned partitions. Connector doesn't support topic mutating SMTs" (the default asynchronous offset tracking rejects a
+renamed topic). Synchronous flushes allow it, at some cost in throughput.
+Switch by changing `SPLIT_BY_SERVICE` and running `./setup.sh` again; nothing has to be reset.
+
+The `es_index` column is the last column of `otel_logs_error` + suffix. On streams from before it existed, `setup.sh` adds it with
+`CREATE OR REPLACE` (the only change ksqlDB allows on a running stream; the query keeps its offsets).
+
+When `setup.sh` runs on an index from before the split, it attaches the pipeline and moves the documents already in it to their
+service indices (`_reindex`, ids kept; it only removes them from the old index when every one was copied).
+
+## Dashboard
+`kibana/otel-error-logs-report.dashboard.json` holds the dashboard "OTel Error Logs Report" (errors over time, by service,
+ERROR vs FATAL, top messages, top exception types, FATAL count, and `service_name` / `environment` dropdowns). The data view in
+it is the placeholder `__DATA_VIEW__`, so the same file fits every environment.
+```bash
+./kibana-dashboard.sh --env dev pull    # after changing the dashboard in Kibana: download it into the file
+./kibana-dashboard.sh --env staging diff   # what push would change there
+./kibana-dashboard.sh --env staging push   # create or update it (the current version goes to kibana/backups/ first)
+```
+Per environment: `KIBANA_DASHBOARD_ID` (empty = `otel-logs-error-report` + suffix; dev keeps the id of the dashboard made in the UI,
+so its links keep working) and `KIBANA_DASHBOARD_ENVIRONMENT` (the preselected value of the environment dropdown; empty = all).
+It needs Kibana 9 or newer (the `/api/dashboards` API) and the "all services" data view from `kibana-data-views.sh`.
+On Kibana 8 build the dashboard in the UI: a dashboard from Kibana 9 cannot be imported into an older Kibana.
 
 ## What each stream does
 1. **`otel_logs_raw`** tells ksqlDB how to read the JSON in `OTEL_TOPIC`. It does not copy data. One schema covers Java and .NET.
@@ -118,6 +183,14 @@ ksqlDB can unpack only one array per step, and cannot filter on what it unpacked
 Each load adds documents. Loading the same file twice gives every document twice, because each Kafka message gets a new offset, so a new id.
 
 ## Telegram alerts
+Two ways, chosen by `TELEGRAM_SENDER` in the env file (never both, so no error is sent twice):
+- `connector`: Kafka Connect sends them. `setup.sh` creates the stream `otel_logs_telegram` + suffix (`ksql/telegram.sql`, one
+  pre-formatted HTML block per error) and the Aiven HTTP sink `otel-logs-telegram` + suffix; `reset.sh` removes both.
+  `./telegram-connector.sh --env dev status | test | setup | remove`. It starts at the end of the topic (no backlog), puts up to
+  4 errors in one message, and when Telegram refuses (429) Connect retries the batch 30 s later instead of failing the task.
+  Needs the Aiven HTTP sink plugin. The bot token is in the connector's `http.url`, visible to whoever may read Connect configs.
+- `script` (default): `telegram-notify.sh`, described below. It refuses to start when `TELEGRAM_SENDER=connector`.
+
 `telegram-notify.sh` reads the topic the sink reads (`otel-logs-error` + suffix) and posts each document to a Telegram chat:
 severity, service, environment, time, host, message, exception and trace id. It is a separate consumer (group
 `telegram-notify` + suffix), so Elasticsearch gets every document whether it runs or not.
@@ -131,6 +204,12 @@ severity, service, environment, time, host, message, exception and trace id. It 
 Documents that arrive within `TELEGRAM_BATCH_SECONDS` (default 10) go into one message. That message shows up to
 `TELEGRAM_MAX_PER_MESSAGE` of them and counts the rest, so during an incident Telegram's limit of about 20 messages a minute
 per group is not reached. `TELEGRAM_MIN_SEVERITY=FATAL` and `TELEGRAM_ENVIRONMENTS='prod'` cut the volume further.
+Every sent message is appended to `telegram-sent.<env>.jsonl` (gitignored): the text, Telegram's message id and the text Telegram
+delivered, and the partition/offset of each document in it. `./telegram-notify.sh --env dev verify` re-reads exactly those records
+from the topic, rebuilds each message and compares it with what was sent and delivered. For a one-to-one test of N messages:
+`TELEGRAM_BATCH_SECONDS=0 TELEGRAM_MAX_MESSAGES=N ./telegram-notify.sh --env dev` (one document per message, stops after N).
+The consumer runs in a named container that is removed when the script ends (also on Ctrl-C or `pkill`).
+
 If the script stops between reading a document and sending it, that document can be skipped, because the consumer saves its position every few seconds.
 Elasticsearch still has it. To get messages for older documents, reset the group's offsets with `kafka-consumer-groups`.
 
