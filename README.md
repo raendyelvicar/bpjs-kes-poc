@@ -56,7 +56,7 @@ Every script prints the environment it loaded first. Give each environment its o
 | `kibana-dashboard.sh pull \| diff \| push` | The "OTel Error Logs Report" dashboard as one file (`kibana/otel-error-logs-report.dashboard.json`), pushed to every environment. Needs Kibana 9 |
 | `kibana.sh` | Kibana login and requests (direct, or behind a password-protected proxy). Used by `kibana-data-views.sh` and `reset.sh` |
 | `telegram-notify.sh [run \| test \| chat-id]` | Sends the ERROR/FATAL documents to a Telegram chat (see below) |
-| `telegram-connector.sh setup \| status \| test \| remove` | Telegram alerts through Kafka Connect (`TELEGRAM_SENDER=connector`): the `ksql/telegram.sql` stream and the Aiven HTTP sink |
+| `telegram-connector.sh setup \| check \| status \| test \| remove` | Telegram alerts through Kafka Connect (`TELEGRAM_SENDER=connector`): the `ksql/telegram.sql` stream and the Aiven HTTP sink |
 | `ksql/otel-logs.sql` | The ksqlDB streams |
 | `gen_otel_logs.py` | Generates `data/otel-logs-week.jsonl` (see below) |
 | `data/container-id.json`, `data/deployment-env.json` | Real payloads: Java and .NET. They contain only INFO records, so they produce 0 documents |
@@ -186,9 +186,14 @@ Each load adds documents. Loading the same file twice gives every document twice
 Two ways, chosen by `TELEGRAM_SENDER` in the env file (never both, so no error is sent twice):
 - `connector`: Kafka Connect sends them. `setup.sh` creates the stream `otel_logs_telegram` + suffix (`ksql/telegram.sql`, one
   pre-formatted HTML block per error) and the Aiven HTTP sink `otel-logs-telegram` + suffix; `reset.sh` removes both.
-  `./telegram-connector.sh --env dev status | test | setup | remove`. It starts at the end of the topic (no backlog), puts up to
+  `./telegram-connector.sh --env dev status | check | test | setup | remove`. It starts at the end of the topic (no backlog), puts up to
   4 errors in one message, and when Telegram refuses (429) Connect retries the batch 30 s later instead of failing the task.
-  Needs the Aiven HTTP sink plugin. The bot token is in the connector's `http.url`, visible to whoever may read Connect configs.
+  Works with the Aiven HTTP sink (open source) or the Confluent HTTP sink (`TELEGRAM_CONNECTOR_PLUGIN`, empty = whichever is
+  installed). The Confluent one needs a Kafka login for its licence and reporter topics (`CONNECT_KAFKA_*` in the env file),
+  runs as a 30-day trial without `CONFLUENT_LICENSE`, and writes Telegram's answer for each record to
+  `otel-logs-telegram-result` + suffix (failures to `-error` + suffix). `check` builds the config and lets Connect validate it
+  without changing anything. The Telegram topic always has 1 partition, so alerts stay in order and can be batched.
+  The bot token is in the connector's URL, visible to whoever may read Connect configs.
 - `script` (default): `telegram-notify.sh`, described below. It refuses to start when `TELEGRAM_SENDER=connector`.
 
 `telegram-notify.sh` reads the topic the sink reads (`otel-logs-error` + suffix) and posts each document to a Telegram chat:
