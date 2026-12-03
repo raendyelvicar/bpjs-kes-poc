@@ -200,6 +200,7 @@ Two ways, chosen by `TELEGRAM_SENDER` in the env file (never both, so no error i
   `otel-logs-telegram-result` + suffix (failures to `-error` + suffix). `check` builds the config and lets Connect validate it
   without changing anything. The Telegram topic always has 1 partition, so alerts stay in order and can be batched.
   The bot token is in the connector's URL, visible to whoever may read Connect configs.
+  How the ksqlDB stages work, step by step: [docs/telegram-sql-flow.md](docs/telegram-sql-flow.md).
 - `script` (default): `telegram-notify.sh`, described below. It refuses to start when `TELEGRAM_SENDER=connector`.
 
 `telegram-notify.sh` reads the topic the sink reads (`otel-logs-error` + suffix) and posts each document to a Telegram chat:
