@@ -189,7 +189,7 @@ Two ways, chosen by `TELEGRAM_SENDER` in the env file (never both, so no error i
   `./telegram-connector.sh --env dev status | check | test | setup | remove`. It starts at the end of the topic (no backlog), puts up to
   3 blocks in one message, and when Telegram refuses (429) Connect retries the batch 30 s later instead of failing the task.
   Similar errors are grouped: per `TELEGRAM_GROUP_SECONDS` window (default 60), errors with the same severity, service,
-  environment, exception type and message (ignoring ids, numbers and path segments with digits) become one block with the
+  environment, exception type and message (ignoring ids, numbers, words with 4+ digits such as SEP numbers or file names, and path segments with digits) become one block with the
   count, first and last time, one sample and the values that differ, e.g. `×9 … 9 different: 10010202, 0090B052, …`.
   When the message has no such values, the request paths are listed instead. Passwords, tokens and keys written as
   `key=value` are masked. A window is sent once the first error after its end arrives (ksqlDB closes windows by stream

@@ -9,8 +9,9 @@
 --                    ->  otel_logs_telegram          one HTML block per group, escaped for a JSON string; the connector reads it
 --
 -- Fingerprint = severity | service | environment | exception type | message | exception message, where in both messages
--- the variable parts become '#': UUIDs, hex ids of 16+ characters, URL path segments with a digit (not v1, v1.0) and
--- numbers, also with a unit (500, 12.5s, 30000ms, 64kb). The values taken out of the message are the group's "different values"; when the message does not contain the
+-- the variable parts become '#': UUIDs, hex ids of 16+ characters, URL path segments with a digit (not v1, v1.0), words
+-- with 4+ digits (letters, digits, _ . - : SEP 1123R0020826V014560, file 1123R..._1787731874.json, 2026-12-03; not
+-- SHA256, Int32, net8.0) and numbers, also with a unit (500, 12.5s, 30000ms, 64kb). The values taken out of the message are the group's "different values"; when the message does not contain the
 -- request path (attributes http.route, url.path, Path, RequestPath, http.target), the path is added to them, so a generic
 -- "An unhandled exception has occurred" lists the endpoints it happened on.
 --
@@ -44,14 +45,15 @@ FROM otel_logs_error__SFX__
 WHERE __WHERE__
 EMIT CHANGES;
 
--- Stage 2. The same regular expression in all three places: what it replaces in the fingerprint is what it collects as values.
+-- Stage 2. The same regular expression in all three places: what it replaces in the fingerprint is what it collects as values,
+-- except progress counters such as [65/100] or (3/10), which are taken out of the message before the values are collected.
 CREATE TABLE otel_logs_telegram_groups__SFX__
   WITH (KAFKA_TOPIC = 'otel-logs-telegram-groups__SFX__', KEY_FORMAT = 'KAFKA', VALUE_FORMAT = 'JSON', PARTITIONS = 1,
         REPLICAS = __REPLICAS__) AS
 SELECT
   CONCAT_WS('|', `severity`, COALESCE(`service_name`, ''), COALESCE(`environment`, ''), COALESCE(`exc_type`, ''),
-    REGEXP_REPLACE(`message`, '[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|\b[0-9a-fA-F]{16,}\b|(?<=/)(?![vV][0-9]+(?:\.[0-9]+)*(?:[/?#\s]|$))[^/?#\s''"]*[0-9][^/?#\s''"]*|(?<![\w.])[0-9]+(?:[.,][0-9]+)*(?:ms|s|m|h|d|[kmg]?b)?(?!\w|\.[0-9])', '#'),
-    REGEXP_REPLACE(COALESCE(`exc_message`, ''), '[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|\b[0-9a-fA-F]{16,}\b|(?<=/)(?![vV][0-9]+(?:\.[0-9]+)*(?:[/?#\s]|$))[^/?#\s''"]*[0-9][^/?#\s''"]*|(?<![\w.])[0-9]+(?:[.,][0-9]+)*(?:ms|s|m|h|d|[kmg]?b)?(?!\w|\.[0-9])', '#')
+    REGEXP_REPLACE(`message`, '[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|\b[0-9a-fA-F]{16,}\b|(?<=/)(?![vV][0-9]+(?:\.[0-9]+)*(?:[/?#\s]|$))[^/?#\s''"]*[0-9][^/?#\s''"]*|(?<![\w.-])(?=[\w.-]*[0-9][\w.-]*[0-9][\w.-]*[0-9][\w.-]*[0-9])[\w.-]*\w|(?<![\w.])[0-9]+(?:[.,][0-9]+)*(?:ms|s|m|h|d|[kmg]?b)?(?!\w|\.[0-9])', '#'),
+    REGEXP_REPLACE(COALESCE(`exc_message`, ''), '[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|\b[0-9a-fA-F]{16,}\b|(?<=/)(?![vV][0-9]+(?:\.[0-9]+)*(?:[/?#\s]|$))[^/?#\s''"]*[0-9][^/?#\s''"]*|(?<![\w.-])(?=[\w.-]*[0-9][\w.-]*[0-9][\w.-]*[0-9][\w.-]*[0-9])[\w.-]*\w|(?<![\w.])[0-9]+(?:[.,][0-9]+)*(?:ms|s|m|h|d|[kmg]?b)?(?!\w|\.[0-9])', '#')
   ) AS `fp`,
   COUNT(*) AS `n`,
   EARLIEST_BY_OFFSET(`severity`) AS `severity`,
@@ -67,8 +69,8 @@ SELECT
   EARLIEST_BY_OFFSET(`trace_id`) AS `trace_id`,
   COLLECT_SET(COALESCE(
     CASE WHEN `path` IS NOT NULL AND INSTR(`message`, `path`) = 0 THEN CONCAT_WS(' ', `path`,
-      NULLIF(ARRAY_JOIN(REGEXP_EXTRACT_ALL('[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|\b[0-9a-fA-F]{16,}\b|(?<=/)(?![vV][0-9]+(?:\.[0-9]+)*(?:[/?#\s]|$))[^/?#\s''"]*[0-9][^/?#\s''"]*|(?<![\w.])[0-9]+(?:[.,][0-9]+)*(?:ms|s|m|h|d|[kmg]?b)?(?!\w|\.[0-9])', `message`), ' '), ''))
-    ELSE ARRAY_JOIN(REGEXP_EXTRACT_ALL('[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|\b[0-9a-fA-F]{16,}\b|(?<=/)(?![vV][0-9]+(?:\.[0-9]+)*(?:[/?#\s]|$))[^/?#\s''"]*[0-9][^/?#\s''"]*|(?<![\w.])[0-9]+(?:[.,][0-9]+)*(?:ms|s|m|h|d|[kmg]?b)?(?!\w|\.[0-9])', `message`), ' ')
+      NULLIF(ARRAY_JOIN(REGEXP_EXTRACT_ALL('[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|\b[0-9a-fA-F]{16,}\b|(?<=/)(?![vV][0-9]+(?:\.[0-9]+)*(?:[/?#\s]|$))[^/?#\s''"]*[0-9][^/?#\s''"]*|(?<![\w.-])(?=[\w.-]*[0-9][\w.-]*[0-9][\w.-]*[0-9][\w.-]*[0-9])[\w.-]*\w|(?<![\w.])[0-9]+(?:[.,][0-9]+)*(?:ms|s|m|h|d|[kmg]?b)?(?!\w|\.[0-9])', REGEXP_REPLACE(`message`, '[\[(][0-9]+/[0-9]+[\])]', '')), ' '), ''))
+    ELSE ARRAY_JOIN(REGEXP_EXTRACT_ALL('[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|\b[0-9a-fA-F]{16,}\b|(?<=/)(?![vV][0-9]+(?:\.[0-9]+)*(?:[/?#\s]|$))[^/?#\s''"]*[0-9][^/?#\s''"]*|(?<![\w.-])(?=[\w.-]*[0-9][\w.-]*[0-9][\w.-]*[0-9][\w.-]*[0-9])[\w.-]*\w|(?<![\w.])[0-9]+(?:[.,][0-9]+)*(?:ms|s|m|h|d|[kmg]?b)?(?!\w|\.[0-9])', REGEXP_REPLACE(`message`, '[\[(][0-9]+/[0-9]+[\])]', '')), ' ')
     END, '')) AS `params`
 FROM otel_logs_telegram_in__SFX__
 -- RETENTION: the window store must keep a closed window until the next error arrives, because that error is what emits
@@ -76,8 +78,8 @@ FROM otel_logs_telegram_in__SFX__
 -- next error came more than ~65 s later was lost (seen on local). 7 days = the longest quiet gap a group survives.
 WINDOW TUMBLING (SIZE __GROUP_SECONDS__ SECONDS, RETENTION 7 DAYS, GRACE PERIOD 5 SECONDS)
 GROUP BY CONCAT_WS('|', `severity`, COALESCE(`service_name`, ''), COALESCE(`environment`, ''), COALESCE(`exc_type`, ''),
-    REGEXP_REPLACE(`message`, '[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|\b[0-9a-fA-F]{16,}\b|(?<=/)(?![vV][0-9]+(?:\.[0-9]+)*(?:[/?#\s]|$))[^/?#\s''"]*[0-9][^/?#\s''"]*|(?<![\w.])[0-9]+(?:[.,][0-9]+)*(?:ms|s|m|h|d|[kmg]?b)?(?!\w|\.[0-9])', '#'),
-    REGEXP_REPLACE(COALESCE(`exc_message`, ''), '[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|\b[0-9a-fA-F]{16,}\b|(?<=/)(?![vV][0-9]+(?:\.[0-9]+)*(?:[/?#\s]|$))[^/?#\s''"]*[0-9][^/?#\s''"]*|(?<![\w.])[0-9]+(?:[.,][0-9]+)*(?:ms|s|m|h|d|[kmg]?b)?(?!\w|\.[0-9])', '#'))
+    REGEXP_REPLACE(`message`, '[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|\b[0-9a-fA-F]{16,}\b|(?<=/)(?![vV][0-9]+(?:\.[0-9]+)*(?:[/?#\s]|$))[^/?#\s''"]*[0-9][^/?#\s''"]*|(?<![\w.-])(?=[\w.-]*[0-9][\w.-]*[0-9][\w.-]*[0-9][\w.-]*[0-9])[\w.-]*\w|(?<![\w.])[0-9]+(?:[.,][0-9]+)*(?:ms|s|m|h|d|[kmg]?b)?(?!\w|\.[0-9])', '#'),
+    REGEXP_REPLACE(COALESCE(`exc_message`, ''), '[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|\b[0-9a-fA-F]{16,}\b|(?<=/)(?![vV][0-9]+(?:\.[0-9]+)*(?:[/?#\s]|$))[^/?#\s''"]*[0-9][^/?#\s''"]*|(?<![\w.-])(?=[\w.-]*[0-9][\w.-]*[0-9][\w.-]*[0-9][\w.-]*[0-9])[\w.-]*\w|(?<![\w.])[0-9]+(?:[.,][0-9]+)*(?:ms|s|m|h|d|[kmg]?b)?(?!\w|\.[0-9])', '#'))
 EMIT FINAL;
 
 -- Stage 3. The table's topic as a stream (no key columns: the windowed key is not needed, and without it the Telegram
