@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate synthetic OpenTelemetry log payloads (OTLP/JSON), one Kafka message per line (stdlib only).
 
-Usage: python3 gen_otel_logs.py --out data/otel-logs-week.jsonl [--days 7] [--per-hour 12] [--end 2026-11-25T07:00:00]
+Usage (from the project folder): python3 tools/gen_otel_logs.py --out data/otel-logs-week.jsonl [--days 7] [--per-hour 12] [--end 2026-11-25T07:00:00]
 
 --end (UTC) defaults to now, so the logs end at the moment you generate them. A future --end gives future logs,
 which Kibana hides in ranges like "Last 7 days"; the script warns about it.
@@ -41,10 +41,10 @@ END = dt.datetime.fromisoformat(a.end).replace(tzinfo=UTC) if a.end else NOW
 if END > NOW + dt.timedelta(minutes=5):
     print(f"WARNING: --end {END:%Y-%m-%d %H:%M} UTC is in the future: these logs will not show in Kibana ranges that end at 'now'.")
 START = END - dt.timedelta(days=a.days)
-HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # the project folder (this file is in tools/)
 
-JAVA_TPL = json.load(open(os.path.join(HERE, "data/container-id.json")))["resourceLogs"][0]["resource"]
-NET_TPL = json.load(open(os.path.join(HERE, "data/deployment-env.json")))["resourceLogs"][0]["resource"]
+JAVA_TPL = json.load(open(os.path.join(ROOT, "data/container-id.json")))["resourceLogs"][0]["resource"]
+NET_TPL = json.load(open(os.path.join(ROOT, "data/deployment-env.json")))["resourceLogs"][0]["resource"]
 
 # name, sdk, version, scopes
 SERVICES = [

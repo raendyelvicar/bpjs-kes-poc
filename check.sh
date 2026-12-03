@@ -3,8 +3,8 @@
 # Read-only. Needs: bash, curl, jq.
 set -uo pipefail
 cd "$(dirname "$0")"
-. ./env.sh
-. ./names.sh
+. ./lib/env.sh
+. ./lib/names.sh
 req() { local auth="$1"; shift; if [ -n "$auth" ]; then curl -sS -m 20 -u "$auth" "$@"; else curl -sS -m 20 "$@"; fi; }
 ksql() { jq -n --arg s "$1" '{ksql: $s, streamsProperties: {}}' \
   | req "${KSQL_AUTH:-}" -X POST -H 'Content-Type: application/vnd.ksql.v1+json' --data @- "$KSQL_URL/ksql"; }

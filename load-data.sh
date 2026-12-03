@@ -14,8 +14,8 @@
 #   PRODUCER_CMD='kafka-console-producer --bootstrap-server broker:9092 --topic otlp_logs_sample' ./load-data.sh test
 set -euo pipefail
 cd "$(dirname "$0")"
-. ./env.sh
-. ./names.sh
+. ./lib/env.sh
+. ./lib/names.sh
 TOPIC="$SAMPLE_TOPIC"
 [ -n "$TOPIC" ] || { echo "Set OTEL_SAMPLE_TOPIC in $ENV_FILE and run ./setup.sh first."; exit 1; }
 MODE="${1:-test}"
@@ -23,11 +23,11 @@ TMPF="$(mktemp)"; trap 'rm -f "$TMPF"' EXIT
 case "$MODE" in
   real) jq -c . data/container-id.json data/deployment-env.json > "$TMPF"; FILE="$TMPF" ;;  # one line = one Kafka message
   test) FILE=data/otel-logs-sample.jsonl ;;
-  week) FILE=data/otel-logs-week.jsonl; [ -f "$FILE" ] || python3 gen_otel_logs.py --out "$FILE" ;;
+  week) FILE=data/otel-logs-week.jsonl; [ -f "$FILE" ] || python3 tools/gen_otel_logs.py --out "$FILE" ;;
   aspnet) FILE=data/otel-logs-aspnet.jsonl
-          [ -f "$FILE" ] || python3 gen_otel_logs.py --out "$FILE" --services WorkerSDMK.Api,Notification.Api --aspnet-share 0.9 ;;
+          [ -f "$FILE" ] || python3 tools/gen_otel_logs.py --out "$FILE" --services WorkerSDMK.Api,Notification.Api --aspnet-share 0.9 ;;
   python) FILE=data/otel-logs-python.jsonl
-          [ -f "$FILE" ] || python3 gen_otel_logs.py --out "$FILE" --services ocrhub-konektor-jkndrive,ocrhub-gateway-latar ;;
+          [ -f "$FILE" ] || python3 tools/gen_otel_logs.py --out "$FILE" --services ocrhub-konektor-jkndrive,ocrhub-gateway-latar ;;
   file) FILE="${2:-}"; [ -f "$FILE" ] || { echo "usage: $0 [--env NAME] file PATH   (no file '$FILE')"; exit 1; }
         jq -c . "$FILE" > "$TMPF" || { echo "$FILE is not JSON"; exit 1; }; FILE="$TMPF" ;;
   *) echo "usage: $0 [--env NAME] [real|test|week|aspnet|python|file PATH]"; exit 1 ;;

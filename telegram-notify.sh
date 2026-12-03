@@ -7,7 +7,7 @@
 #   ./telegram-notify.sh [--env NAME] verify     check the sent log against the topic: every sent message is rebuilt from the
 #                                                exact records (partition/offset) it came from and compared with what was sent
 #                                                and with the text Telegram says it delivered
-# Every sent message is appended to the sent log (TELEGRAM_SENT_LOG, default telegram-sent.<env>.jsonl): the text, Telegram's
+# Every sent message is appended to the sent log (TELEGRAM_SENT_LOG, default out/telegram-sent.<env>.jsonl): the text, Telegram's
 # message id and delivered text, and the partition/offset of each document in it. TELEGRAM_MAX_MESSAGES=N stops after N messages
 # (0 = never). For a one-to-one test: TELEGRAM_BATCH_SECONDS=0 sends each document as its own message.
 # Documents that arrive within TELEGRAM_BATCH_SECONDS go into one message (at most TELEGRAM_MAX_PER_MESSAGE shown,
@@ -16,14 +16,14 @@
 #   CONSUMER_CMD='kafka-console-consumer --bootstrap-server broker:9092 --topic otel-logs-error_dev --group telegram-notify_dev' ./telegram-notify.sh
 set -euo pipefail
 cd "$(dirname "$0")"
-. ./env.sh
-. ./names.sh
+. ./lib/env.sh
+. ./lib/names.sh
 : "${TELEGRAM_BOT_TOKEN:?set TELEGRAM_BOT_TOKEN in $ENV_FILE (from @BotFather)}"
 MODE="${1:-run}"
 MIN="${TELEGRAM_MIN_SEVERITY:-ERROR}"; ENVS="${TELEGRAM_ENVIRONMENTS:-}"
 BATCH="${TELEGRAM_BATCH_SECONDS:-10}"; MAX="${TELEGRAM_MAX_PER_MESSAGE:-5}"
 case "$MIN" in ERROR|FATAL) ;; *) echo "TELEGRAM_MIN_SEVERITY must be ERROR or FATAL (got '$MIN')" >&2; exit 2 ;; esac
-LIMIT="${TELEGRAM_MAX_MESSAGES:-0}"; SENT_LOG="${TELEGRAM_SENT_LOG:-telegram-sent.${ENV_NAME:-default}.jsonl}"
+LIMIT="${TELEGRAM_MAX_MESSAGES:-0}"; SENT_LOG="${TELEGRAM_SENT_LOG:-out/telegram-sent.${ENV_NAME:-default}.jsonl}"; mkdir -p "$(dirname "$SENT_LOG")"
 case "$LIMIT$BATCH" in *[!0-9]*) echo "TELEGRAM_MAX_MESSAGES and TELEGRAM_BATCH_SECONDS must be whole numbers" >&2; exit 2 ;; esac
 API="${TELEGRAM_API_URL:-https://api.telegram.org}/bot$TELEGRAM_BOT_TOKEN"
 GROUP="telegram-notify$SFX"

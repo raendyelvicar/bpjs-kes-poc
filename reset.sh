@@ -4,8 +4,8 @@
 # The OTel source topic (OTEL_TOPIC) is NOT deleted. Add --yes to skip the question.   ./reset.sh [--env local|dev|staging] [--yes]
 set -euo pipefail
 cd "$(dirname "$0")"
-. ./env.sh
-. ./names.sh
+. ./lib/env.sh
+. ./lib/names.sh
 if [ "${1:-}" != --yes ]; then
   read -r -p "This deletes the OTel error pipeline in environment '${ENV_NAME:-default}' with suffix '$SFX' (index $INDEX) on $KSQL_URL / $ES_URL. Type yes to continue: " ans
   [ "$ans" = yes ] || { echo "cancelled"; exit 1; }
@@ -54,7 +54,7 @@ SVC_INDICES=$(req "${ES_AUTH:-}" "$ES_URL/_cat/indices/$SERVICE_INDEX_PREFIX*?fo
   | jq -r 'if type == "array" then .[].index else empty end' 2>/dev/null || true)
 if [ -n "${KIBANA_URL:-}" ]; then
   TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
-  . ./kibana.sh
+  . ./lib/kibana.sh
   kibana_login || echo "  Kibana data views are kept: delete them in Kibana (Stack Management > Data Views)."
   for id in "$INDEX" $SVC_INDICES; do   # the data view ids kibana-data-views.sh gives them
     code=$(kreq -o /dev/null -w '%{http_code}' -X DELETE "$KBASE/api/data_views/data_view/$id" || true)

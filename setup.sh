@@ -6,14 +6,14 @@
 #   ./setup.sh [--env NAME]                    do it, with .env.NAME (local, dev, staging; none = .env)
 #   ./setup.sh [--env NAME] --dry-run [DIR]    change nothing: read-only requests (checks, SHOW TOPICS, DESCRIBE, reading the connector
 #                                 config) still run so the plan is accurate, but every request that would change something is
-#                                 written to DIR (default ./dry-run, or ./dry-run-NAME with --env) as commands.sh + request bodies, with passwords masked.
+#                                 written to DIR (default out/dry-run, or out/dry-run-NAME with --env) as commands.sh + request bodies, with passwords masked.
 set -euo pipefail
 cd "$(dirname "$0")"
-. ./env.sh
+. ./lib/env.sh
 DRY=0; PLAN=""
 case "${1:-}" in
   "") ;;
-  -n|--dry-run) DRY=1; PLAN="${2:-dry-run${ENV_NAME:+-$ENV_NAME}}" ;;
+  -n|--dry-run) DRY=1; PLAN="${2:-out/dry-run${ENV_NAME:+-$ENV_NAME}}" ;;
   *) echo "usage: $0 [--env local|dev|staging] [--dry-run [DIR]]" >&2; exit 2 ;;
 esac
 : "${KSQL_URL:?set KSQL_URL in $ENV_FILE}" "${CONNECT_URL:?set CONNECT_URL in $ENV_FILE}" "${ES_URL:?set ES_URL in $ENV_FILE}"
@@ -21,7 +21,7 @@ esac
 : "${OTEL_TOPIC:?set OTEL_TOPIC in $ENV_FILE (the Kafka topic OTel writes its logs to)}"
 . ./sink-config.sh   # sink_prepare / sink_config: the sink connector config, shared with ./sink-config.sh --env NAME
 sink_prepare
-. ./names.sh
+. ./lib/names.sh
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 
 # --- dry run: record instead of send -------------------------------------------------------------------------------
@@ -35,8 +35,8 @@ if [ "$DRY" = 1 ]; then
 set -euo pipefail
 cd "$(dirname "$0")"
 HDR
-  # The *_AUTH values come from the same env file setup.sh used.
-  printf '# Environment: %s. The *_AUTH values are read from %s.\nset -a; . ../%s; set +a\n' "${ENV_NAME:-default}" "$ENV_FILE" "$ENV_FILE" >> "$PLAN/commands.sh"
+  # The *_AUTH values come from the same env file setup.sh used. Absolute path: the plan folder can be at any depth.
+  printf '# Environment: %s. The *_AUTH values are read from %s.\nset -a; . "%s"; set +a\n' "${ENV_NAME:-default}" "$ENV_FILE" "$PWD/$ENV_FILE" >> "$PLAN/commands.sh"
   echo "DRY RUN: nothing will be changed. Plan folder: $PLAN/"
 fi
 auth_var() {   # which .env login belongs to a URL (for the commands in the plan)
@@ -354,7 +354,7 @@ if [ -n "$SHARED_CONNECTOR" ]; then
     jq --arg t "$OUT_TOPIC" '.topics = ([(.topics // "") | split(",")[] | gsub("^\\s+|\\s+$"; "") | select(. != "")] + [$t] | join(","))' \
       "$TMP/cur.json" > "$TMP/sink.json"
     # Always keep the new config locally, so it can be applied by someone who may change the connector.
-    OUT_CFG="connector-config.$CONNECTOR.json"
+    OUT_CFG="out/connector-config.$CONNECTOR.json"; mkdir -p out
     if [ "$DRY" = 1 ]; then
       echo "  [dry run] would write the new config to $OUT_CFG"
       jq -r --arg t "$OUT_TOPIC" '"  [dry run] topics: \(.topics)  (adds \($t))"' "$TMP/sink.json"

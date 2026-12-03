@@ -3,11 +3,11 @@
 #   setup.sh sources this file and sends sink_config to Connect;
 #   run on its own, it writes that config to a file, for review or to apply by hand:
 #
-#   ./sink-config.sh --env NAME            writes sink.NAME.json   ({"name": ..., "config": {...}}, the POST /connectors shape)
-#   ./sink-config.sh --env NAME --masked   the same with passwords as "***" (safe to share; not usable as it is)
+#   ./sink-config.sh --env NAME            writes out/sink.NAME.json   ({"name": ..., "config": {...}}, the POST /connectors shape)
+#   ./sink-config.sh --env NAME --masked   writes out/sink.NAME.masked.json: the same with passwords as "***" (safe to share; not usable as it is)
 #
 # Apply a file by hand (creates or updates the connector):
-#   jq .config sink.dev.json | curl -u "$CONNECT_AUTH" -X PUT -H 'Content-Type: application/json' --data @- "$CONNECT_URL/connectors/$(jq -r .name sink.dev.json)/config"
+#   jq .config out/sink.dev.json | curl -u "$CONNECT_AUTH" -X PUT -H 'Content-Type: application/json' --data @- "$CONNECT_URL/connectors/$(jq -r .name out/sink.dev.json)/config"
 # The unmasked files hold the Elasticsearch password: they are written with mode 600 and .gitignore excludes them.
 
 # sink_prepare  -> defaults for the values the config needs (after env.sh). Sets PARTITIONS, REPLICAS, ES_SINK_URL, ES_SINK_TRUSTSTORE.
@@ -65,19 +65,19 @@ sink_config() {
   } end)'
 }
 
-# Run on its own: write sink.<env>.json.
+# Run on its own: write out/sink.<env>.json.
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
   set -euo pipefail
   cd "$(dirname "$0")"
-  . ./env.sh
+  . ./lib/env.sh
   MASK=0
   case "${1:-}" in "") ;; --masked) MASK=1 ;; *) echo "usage: $0 [--env local|dev|staging] [--masked]" >&2; exit 2 ;; esac
   : "${ES_URL:?set ES_URL in $ENV_FILE}" "${ES_SINK_USER:?set ES_SINK_USER in $ENV_FILE}" "${ES_SINK_PASSWORD:?set ES_SINK_PASSWORD in $ENV_FILE}"
-  . ./names.sh
+  . ./lib/names.sh
   [ -n "$SHARED_CONNECTOR" ] && echo "NOTE: EXISTING_CONNECTOR='$SHARED_CONNECTOR' is set, so setup.sh does not use this config: it only adds the topic to that connector." >&2
   sink_prepare
-  OUT="sink.${ENV_NAME:-default}.json"; [ "$MASK" = 1 ] && OUT="sink.${ENV_NAME:-default}.masked.json"
-  umask 077
+  OUT="out/sink.${ENV_NAME:-default}.json"; [ "$MASK" = 1 ] && OUT="out/sink.${ENV_NAME:-default}.masked.json"
+  umask 077; mkdir -p out
   sink_config | jq --arg name "$CONNECTOR" --argjson mask "$MASK" \
     '{name: $name, config: (if $mask == 1 then with_entries(if (.key | test("password"; "i")) then .value = "***" else . end) else . end)}' > "$OUT"
   echo "written: $OUT (connector $CONNECTOR, split by service: $SPLIT_MODE$( [ "$MASK" = 1 ] && echo ', passwords masked' || echo ', contains the password: do not share or commit'))"

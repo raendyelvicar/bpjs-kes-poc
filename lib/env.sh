@@ -3,7 +3,7 @@
 #   --env NAME | -e NAME | --env=NAME   anywhere in the script's arguments (taken out before the script reads them)
 #   OTEL_ENV=NAME                       in the shell
 #   (neither)                           plain .env, as before
-# NAME is local, dev or staging (any NAME with a .env.NAME file next to this one works).
+# NAME is local, dev or staging (any NAME with a .env.NAME file in the project folder works; the scripts cd there first).
 # Sets ENV_NAME ('' for plain .env) and ENV_FILE, and exports every value in that file.
 ENV_NAME="${OTEL_ENV:-}"
 _env_args=()

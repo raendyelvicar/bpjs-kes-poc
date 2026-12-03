@@ -2,15 +2,15 @@
 # Creates the Kibana data views for the OTel error logs: one for all services ($INDEX + $INDEX-*) and one per service index
 # ($INDEX-<service>). Only missing ones are created; existing ones (also ones you edited) are left as they are. Safe to rerun.
 # A new service gets its index with its first document, and its data view the next time this runs.
-# Needs: bash, curl, jq. Kibana logins: see kibana.sh (KIBANA_AUTH, and KIBANA_PROXY_AUTH for a password-protected proxy).
+# Needs: bash, curl, jq. Kibana logins: see lib/kibana.sh (KIBANA_AUTH, and KIBANA_PROXY_AUTH for a password-protected proxy).
 #
 #   ./kibana-data-views.sh [--env NAME]                  once (setup.sh runs it at the end)
 #   ./kibana-data-views.sh [--env NAME] --watch [SEC]    keep going, every SEC seconds (default 60)
-#   cron, every 5 minutes:  */5 * * * * cd /path/to/otel-error-logs && ./kibana-data-views.sh --env local >> kibana-data-views.log 2>&1
+#   cron, every 5 minutes:  */5 * * * * cd /path/to/otel-error-logs && ./kibana-data-views.sh --env local >> out/kibana-data-views.log 2>&1
 set -euo pipefail
 cd "$(dirname "$0")"
-. ./env.sh
-. ./names.sh
+. ./lib/env.sh
+. ./lib/names.sh
 WATCH=0; EVERY=60
 case "${1:-}" in
   "") ;;
@@ -21,7 +21,7 @@ esac
 : "${ES_URL:?set ES_URL in $ENV_FILE}"
 LABEL="${ENV_NAME:-${SFX#_}}"; LABEL="${LABEL:-default}"   # shown in the data view names, e.g. "OTel errors (local): payment-api"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
-. ./kibana.sh
+. ./lib/kibana.sh
 req() { local auth="$1"; shift; if [ -n "$auth" ]; then curl -sS -m 20 -u "$auth" "$@"; else curl -sS -m 20 "$@"; fi; }
 
 # ensure ID PATTERN NAME  -> creates the data view unless one with this id exists. 0 = there now, 1 = failed.

@@ -32,7 +32,7 @@ Remove everything with `./reset.sh` (or `./reset.sh --yes`). The OTel source top
 Each environment has its own settings file: `.env.local`, `.env.dev`, `.env.staging` (all gitignored; start from `.env.example`).
 Add `--env NAME` to any script, or set `OTEL_ENV=NAME` once in the shell. Without either, plain `.env` is used.
 ```bash
-./setup.sh --env dev --dry-run    # plan goes to ./dry-run-dev
+./setup.sh --env dev --dry-run    # plan goes to out/dry-run-dev
 ./setup.sh --env dev
 ./load-data.sh --env local test
 ./check.sh --env staging
@@ -43,22 +43,36 @@ Every script prints the environment it loaded first. Give each environment its o
 `_staging`), so that two of them on one cluster never touch each other's topics, streams, connector or index.
 
 ## Files
+```
+otel-error-logs/
+├── setup.sh check.sh reset.sh load-data.sh sink-config.sh     the commands you run
+├── telegram-connector.sh telegram-notify.sh                   (all run from this folder)
+├── kibana-data-views.sh kibana-dashboard.sh
+├── lib/      helpers the commands load: env.sh, names.sh, kibana.sh (not run on their own)
+├── tools/    gen_otel_logs.py
+├── ksql/     ksqlDB statements          kibana/   dashboard file
+├── data/     sample payloads            docs/     explanations and change documents
+├── out/      generated files (gitignored): sink configs, dry-run plans, sent logs, logs
+└── .env.example  client.properties.example  (copy to .env.NAME / client.properties)
+```
+
 | File | What it is |
 |---|---|
-| `env.sh` | Loads `.env.NAME` for `--env NAME` / `OTEL_ENV`, or `.env`. Used by every script |
-| `names.sh` | Every name the pipeline creates, built from `NAME_SUFFIX` |
+| `lib/env.sh` | Loads `.env.NAME` for `--env NAME` / `OTEL_ENV`, or `.env`. Used by every script |
+| `lib/names.sh` | Every name the pipeline creates, built from `NAME_SUFFIX` |
 | `setup.sh` | Checks ksqlDB, Connect (and the plugin) and Elasticsearch (version). Then it creates the index template, the streams, the optional sample feed and the sink connector |
-| `sink-config.sh [--masked]` | The Elasticsearch sink connector config for one environment (`setup.sh` uses it too). Run on its own, writes `sink.<env>.json` to review or apply by hand; it holds the password, so it is gitignored (`--masked` writes a shareable copy) |
+| `sink-config.sh [--masked]` | The Elasticsearch sink connector config for one environment (`setup.sh` uses it too). Run on its own, writes `out/sink.<env>.json` to review or apply by hand; it holds the password, so it is gitignored (`--masked` writes a shareable copy) |
 | `check.sh` | Read-only status: queries running, connector tasks, number of documents by severity and service, rejected documents |
 | `load-data.sh real \| test \| week \| aspnet \| python` | Sends sample payloads to `OTEL_SAMPLE_TOPIC` and prints how many documents to expect |
 | `reset.sh` | Removes what `setup.sh` created |
 | `kibana-data-views.sh [--watch [SEC]]` | Creates the missing Kibana data views: all services, and one per service index |
 | `kibana-dashboard.sh pull \| diff \| push` | The "OTel Error Logs Report" dashboard as one file (`kibana/otel-error-logs-report.dashboard.json`), pushed to every environment. Needs Kibana 9 |
-| `kibana.sh` | Kibana login and requests (direct, or behind a password-protected proxy). Used by `kibana-data-views.sh` and `reset.sh` |
+| `lib/kibana.sh` | Kibana login and requests (direct, or behind a password-protected proxy). Used by `kibana-data-views.sh` and `reset.sh` |
 | `telegram-notify.sh [run \| test \| chat-id]` | Sends the ERROR/FATAL documents to a Telegram chat (see below) |
 | `telegram-connector.sh setup \| check \| status \| test \| remove` | Telegram alerts through Kafka Connect (`TELEGRAM_SENDER=connector`): the `ksql/telegram.sql` stream and the Aiven HTTP sink |
 | `ksql/otel-logs.sql` | The ksqlDB streams |
-| `gen_otel_logs.py` | Generates `data/otel-logs-week.jsonl` (see below) |
+| `ksql/telegram.sql` | The ksqlDB stages of the Telegram alerts (see [docs/telegram-sql-flow.md](docs/telegram-sql-flow.md)) |
+| `tools/gen_otel_logs.py` | Generates `data/otel-logs-week.jsonl` (see below) |
 | `data/container-id.json`, `data/deployment-env.json` | Real payloads: Java and .NET. They contain only INFO records, so they produce 0 documents |
 | `data/otel-logs-sample.jsonl` | The same two payloads with ERROR, FATAL, Warning and Critical records added. They produce 4 documents |
 | `data/otel-logs-week.jsonl` | Generated week of logs. It is large: delete it before you ship this folder, and `load-data.sh week` makes it again |
@@ -74,7 +88,7 @@ Every name gets `NAME_SUFFIX` from `.env` at the end. With `NAME_SUFFIX='_dev'` 
 | Elasticsearch | index `otel-logs-error_dev` (the sink writes here; it stays empty), one index per service `otel-logs-error_dev-<service>`, ingest pipeline `otel-logs-error-route_dev`, index templates `otel-logs-error_dev` and `otel-logs-error-services_dev` (`otel-logs-error_dev-*`), component template `otel-logs-error-mappings_dev` |
 | Kibana (only if `KIBANA_URL` is set) | data view `OTel errors (dev): all services` (id `otel-logs-error_dev`) and one `OTel errors (dev): <service>` per service index (id = index name) |
 
-All names are defined in one place, `names.sh`. `check.sh` and `reset.sh` act only on the names with your suffix,
+All names are defined in one place, `lib/names.sh`. `check.sh` and `reset.sh` act only on the names with your suffix,
 so other copies on the same cluster are never touched. The suffix may contain only `a-z`, `0-9` and `_`.
 
 ### Using a sink connector you already have
@@ -87,7 +101,7 @@ already match the topic. `reset.sh` only removes the topic from the connector's 
 
 If the `CONNECT_AUTH` login may not read the connector (HTTP 403), save its config to a file and set `EXISTING_CONNECTOR_CONFIG`
 to it. The file can be the plain config (`GET /connectors/<name>/config`), `{"name": ..., "config": {...}}`, or a `.properties` file.
-`setup.sh` writes the new config to `connector-config.<name>.json` (it holds the password, and `.gitignore` excludes it). If the
+`setup.sh` writes the new config to `out/connector-config.<name>.json` (it holds the password, and `.gitignore` excludes it). If the
 login may not change the connector either, setup prints the `curl` command for someone who may.
 
 ## One index per service
@@ -104,7 +118,7 @@ Kibana does not create data views by itself. `kibana-data-views.sh` creates the 
 `setup.sh` runs it once. For services that appear later, run it again, from cron or with `--watch`:
 ```bash
 ./kibana-data-views.sh --env dev --watch 60      # keeps running, checks every 60 s
-*/5 * * * * cd /path/to/otel-error-logs && ./kibana-data-views.sh --env dev >> kibana-data-views.log 2>&1   # crontab
+*/5 * * * * cd /path/to/otel-error-logs && ./kibana-data-views.sh --env dev >> out/kibana-data-views.log 2>&1   # crontab
 ```
 It needs `KIBANA_URL` and a login with the Data View Management privilege in `KIBANA_AUTH` (empty = `ES_AUTH`).
 If a proxy in front of Kibana asks for its own password first (a browser popup before Kibana's login page, e.g. Caddy
@@ -177,7 +191,7 @@ ksqlDB can unpack only one array per step, and cannot filter on what it unpacked
 - `./load-data.sh week` sends a generated week of logs from 6 services (`smartcorpu-be-java`, `payment-api`, `WorkerSDMK.Api`, `Notification.Api`, `ocrhub-konektor-jkndrive`, `ocrhub-gateway-latar`)
   in dev, staging and prod. It contains a prod database outage and a .NET crash loop, plus some unusual records on purpose: no `severityNumber`,
   `timeUnixNano` "0", and lowercase severity text. The script prints the expected count.
-  To rebuild the file so it ends now: `python3 gen_otel_logs.py --out data/otel-logs-week.jsonl --days 7`.
+  To rebuild the file so it ends now: `python3 tools/gen_otel_logs.py --out data/otel-logs-week.jsonl --days 7`.
   `--end 2026-11-20T07:00:00` sets another end time (UTC). Avoid future dates: Kibana ranges like "Last 7 days" end at now and would hide those logs.
 
 Each load adds documents. Loading the same file twice gives every document twice, because each Kafka message gets a new offset, so a new id.
@@ -216,7 +230,7 @@ severity, service, environment, time, host, message, exception and trace id. It 
 Documents that arrive within `TELEGRAM_BATCH_SECONDS` (default 10) go into one message. That message shows up to
 `TELEGRAM_MAX_PER_MESSAGE` of them and counts the rest, so during an incident Telegram's limit of about 20 messages a minute
 per group is not reached. `TELEGRAM_MIN_SEVERITY=FATAL` and `TELEGRAM_ENVIRONMENTS='prod'` cut the volume further.
-Every sent message is appended to `telegram-sent.<env>.jsonl` (gitignored): the text, Telegram's message id and the text Telegram
+Every sent message is appended to `out/telegram-sent.<env>.jsonl` (gitignored): the text, Telegram's message id and the text Telegram
 delivered, and the partition/offset of each document in it. `./telegram-notify.sh --env dev verify` re-reads exactly those records
 from the topic, rebuilds each message and compares it with what was sent and delivered. For a one-to-one test of N messages:
 `TELEGRAM_BATCH_SECONDS=0 TELEGRAM_MAX_MESSAGES=N ./telegram-notify.sh --env dev` (one document per message, stops after N).

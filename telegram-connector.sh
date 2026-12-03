@@ -26,8 +26,8 @@
 # Note: the bot token is part of http.url, so anyone who may read connector configs in Connect can see it.
 set -euo pipefail
 cd "$(dirname "$0")"
-. ./env.sh
-. ./names.sh
+. ./lib/env.sh
+. ./lib/names.sh
 CMD="${1:-status}"
 case "$CMD" in setup|check|status|test|remove) ;; *) echo "usage: $0 [--env NAME] setup|check|status|test|remove" >&2; exit 2 ;; esac
 TG_CONNECTOR="otel-logs-telegram$SFX"; TG_STREAM="otel_logs_telegram$SFX"; TG_TOPIC="otel-logs-telegram$SFX"

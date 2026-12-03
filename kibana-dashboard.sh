@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The Kibana dashboard "OTel Error Logs Report", kept as one file in this folder and pushed to every environment.
-# Needs Kibana 9 or newer (its /api/dashboards API), and bash, curl, jq. Kibana logins: see kibana.sh.
+# Needs Kibana 9 or newer (its /api/dashboards API), and bash, curl, jq. Kibana logins: see lib/kibana.sh.
 #
 #   ./kibana-dashboard.sh --env NAME pull   download the dashboard into kibana/otel-error-logs-report.dashboard.json
 #                                           (the environment's data view becomes __DATA_VIEW__, so the file fits every environment)
@@ -13,8 +13,8 @@
 # Typical change: edit in the Kibana UI on one environment, pull there, review the file, push to the others.
 set -euo pipefail
 cd "$(dirname "$0")"
-. ./env.sh
-. ./names.sh
+. ./lib/env.sh
+. ./lib/names.sh
 CMD="${1:-}"
 case "$CMD" in pull|push|diff) ;; *) echo "usage: $0 --env NAME pull|diff|push" >&2; exit 2 ;; esac
 : "${KIBANA_URL:?set KIBANA_URL in $ENV_FILE}"
@@ -23,7 +23,7 @@ DASH_ID="${KIBANA_DASHBOARD_ID:-otel-logs-error-report$SFX}"
 DATA_VIEW="$INDEX"   # the "all services" data view kibana-data-views.sh creates has the base index name as its id
 H='elastic-api-version: 2023-10-31'
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
-. ./kibana.sh
+. ./lib/kibana.sh
 kibana_login
 
 v=$(kreq "${KIBANA_URL%/}/api/status" | jq -r '.version.number // empty')
