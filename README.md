@@ -184,10 +184,16 @@ Each load adds documents. Loading the same file twice gives every document twice
 
 ## Telegram alerts
 Two ways, chosen by `TELEGRAM_SENDER` in the env file (never both, so no error is sent twice):
-- `connector`: Kafka Connect sends them. `setup.sh` creates the stream `otel_logs_telegram` + suffix (`ksql/telegram.sql`, one
-  pre-formatted HTML block per error) and the Aiven HTTP sink `otel-logs-telegram` + suffix; `reset.sh` removes both.
+- `connector`: Kafka Connect sends them. `setup.sh` creates the ksqlDB stages of `ksql/telegram.sql` (ending in the stream
+  `otel_logs_telegram` + suffix) and the Aiven HTTP sink `otel-logs-telegram` + suffix; `reset.sh` removes both.
   `./telegram-connector.sh --env dev status | check | test | setup | remove`. It starts at the end of the topic (no backlog), puts up to
-  4 errors in one message, and when Telegram refuses (429) Connect retries the batch 30 s later instead of failing the task.
+  3 blocks in one message, and when Telegram refuses (429) Connect retries the batch 30 s later instead of failing the task.
+  Similar errors are grouped: per `TELEGRAM_GROUP_SECONDS` window (default 60), errors with the same severity, service,
+  environment, exception type and message (ignoring ids, numbers and path segments with digits) become one block with the
+  count, first and last time, one sample and the values that differ, e.g. `×9 … 9 different: 10010202, 0090B052, …`.
+  When the message has no such values, the request paths are listed instead. Passwords, tokens and keys written as
+  `key=value` are masked. A window is sent once the first error after its end arrives (ksqlDB closes windows by stream
+  time), so after a lone burst the block waits for the next error. `setup` recreates the stages, losing open windows.
   Works with the Aiven HTTP sink (open source) or the Confluent HTTP sink (`TELEGRAM_CONNECTOR_PLUGIN`, empty = whichever is
   installed). The Confluent one needs a Kafka login for its licence and reporter topics (`CONNECT_KAFKA_*` in the env file),
   runs as a 30-day trial without `CONFLUENT_LICENSE`, and writes Telegram's answer for each record to

@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
-# Telegram alerts through Kafka Connect (TELEGRAM_SENDER=connector): a ksqlDB stream formats each ERROR/FATAL document
-# (ksql/telegram.sql) into topic otel-logs-telegram<suffix>, and the Aiven HTTP sink posts it to Telegram's sendMessage.
+# Telegram alerts through Kafka Connect (TELEGRAM_SENDER=connector): ksqlDB groups identical or similar ERROR/FATAL
+# documents per TELEGRAM_GROUP_SECONDS window (default 60) and writes one formatted block per group (count, first/last time,
+# one sample, the values that differ) into topic otel-logs-telegram<suffix> (ksql/telegram.sql); the HTTP sink posts it to
+# Telegram's sendMessage. A window is sent when the first error after its end arrives (ksqlDB stream time), so after a lone
+# burst the summary waits for the next error.
 #
 #   ./telegram-connector.sh --env NAME setup    create or update the stream and the connector (setup.sh runs it)
 #   ./telegram-connector.sh --env NAME check    build the connector config and let Connect validate it; changes nothing
@@ -10,7 +13,8 @@
 #
 # Built to avoid what went wrong with the first Telegram connector (1000+ duplicate messages):
 #   - consumer.override.auto.offset.reset=latest and the stream starts at the end: no backlog is ever sent;
-#   - batching: up to 4 errors per Telegram message, so an incident stays under Telegram's ~20 messages a minute;
+#   - grouping and batching: one block per group of similar errors, up to 3 blocks per Telegram message, so an incident
+#     stays under Telegram's ~20 messages a minute;
 #   - kafka.retry.backoff.ms: when Telegram refuses (429 too many requests) after max.retries, Connect retries the
 #     batch 30 s later instead of failing the task. A failing task never committed its offsets and resent everything.
 # Works with either HTTP sink plugin on the Connect workers (TELEGRAM_CONNECTOR_PLUGIN=aiven|confluent; empty = whichever is installed):
@@ -27,6 +31,10 @@ cd "$(dirname "$0")"
 CMD="${1:-status}"
 case "$CMD" in setup|check|status|test|remove) ;; *) echo "usage: $0 [--env NAME] setup|check|status|test|remove" >&2; exit 2 ;; esac
 TG_CONNECTOR="otel-logs-telegram$SFX"; TG_STREAM="otel_logs_telegram$SFX"; TG_TOPIC="otel-logs-telegram$SFX"
+# The stages before TG_STREAM (ksql/telegram.sql): filtered errors -> windowed groups table -> that table's topic as a stream.
+TG_IN="otel_logs_telegram_in$SFX"; TG_GROUPS="otel_logs_telegram_groups$SFX"; TG_GROUPS_S="otel_logs_telegram_groups_s$SFX"
+GROUP_SECONDS="${TELEGRAM_GROUP_SECONDS:-60}"
+case "$GROUP_SECONDS" in ''|*[!0-9]*|0) echo "TELEGRAM_GROUP_SECONDS must be a whole number of seconds, at least 1 (got '$GROUP_SECONDS')" >&2; exit 2 ;; esac
 PARTITIONS="${PARTITIONS:-3}"; REPLICAS="${REPLICAS:-1}"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 req() { local auth="$1"; shift; if [ -n "$auth" ]; then curl -sS -m 60 -u "$auth" "$@"; else curl -sS -m 60 "$@"; fi; }
@@ -35,6 +43,27 @@ ksql() {
   jq -n --arg s "$1" --arg r "${2:-latest}" '{ksql: $s, streamsProperties: {"ksql.streams.auto.offset.reset": $r}}' > "$TMP/kq.json"
   local code; code=$(req "${KSQL_AUTH:-}" -o "$TMP/k.json" -w '%{http_code}' -X POST -H 'Content-Type: application/vnd.ksql.v1+json' --data @"$TMP/kq.json" "$KSQL_URL/ksql") || code=000
   [ "$code" = 200 ]
+}
+# drop_tg [delete]  -> stops the queries of the Telegram stages and drops them, last stage first. With "delete" their topics
+# go too; without, the topics stay (setup recreates the stages on them, and the connector keeps its offsets in TG_TOPIC).
+# Also drops the single-stage TG_STREAM of earlier versions. TG_GROUPS_S is only a view of TG_GROUPS's topic: never deletes it.
+drop_tg() {
+  local del=""; [ "${1:-}" = delete ] && del=" DELETE TOPIC"
+  if ksql 'SHOW QUERIES;'; then
+    local names; names=$(printf '%s\n' "$TG_STREAM" "$TG_GROUPS" "$TG_IN" | tr a-z A-Z | jq -R . | jq -sc .)
+    for id in $(jq -r --argjson n "$names" '.[0].queries[]? | select(any(.sinks[]; . as $s | $n | index($s))) | .id' "$TMP/k.json"); do
+      ksql "TERMINATE $id;" && echo "  terminated $id" || echo "  could not terminate $id: $(jq -r '.message // .' "$TMP/k.json" | head -c 300)" >&2
+    done
+  fi
+  local stmt
+  for stmt in "DROP STREAM IF EXISTS $TG_STREAM$del;" "DROP STREAM IF EXISTS $TG_GROUPS_S;" \
+              "DROP TABLE IF EXISTS $TG_GROUPS$del;" "DROP STREAM IF EXISTS $TG_IN$del;"; do
+    if ksql "$stmt"; then
+      # Not "dropped" = it did not exist (IF EXISTS): fine, nothing to say.
+      if jq -e '.[0].commandStatus.message // "" | test("dropped")' "$TMP/k.json" >/dev/null; then echo "  ${stmt%;}"; fi
+    else echo "  $stmt failed: $(jq -r '.message // .' "$TMP/k.json" | head -c 300)" >&2; return 1; fi
+  done
+  return 0
 }
 
 case "$CMD" in
@@ -63,15 +92,19 @@ setup|check)
   envs=$(printf '%s' "${TELEGRAM_ENVIRONMENTS:-}" | tr ',' '\n' | sed -e 's/^ *//' -e 's/ *$//' -e '/^$/d' -e "s/'/''/g" -e "s/.*/'&'/" | paste -sd, -)
   [ -n "$envs" ] && where="$where AND \`environment\` IN ($envs)"
   # LC_ALL=C: the file has emoji, which macOS sed refuses ("illegal byte sequence") in a UTF-8 locale.
-  # Always 1 partition: alerts stay in order, and the connector batches per partition (with 3, records spread out and
-  # every error became its own message; seen on staging).
-  LC_ALL=C sed -e "s/__SFX__/$SFX/g" -e "s/__PARTITIONS__/1/g" -e "s/__REPLICAS__/$REPLICAS/g" ksql/telegram.sql \
+  # Every stage has 1 partition: alerts stay in order, the connector batches per partition (with 3, records spread out and
+  # every error became its own message; seen on staging), and one partition advances the window clock with every error.
+  LC_ALL=C sed -e "s/__SFX__/$SFX/g" -e "s/__REPLICAS__/$REPLICAS/g" -e "s/__GROUP_SECONDS__/$GROUP_SECONDS/g" ksql/telegram.sql \
     | LC_ALL=C awk -v w="$where" '{ gsub(/__WHERE__/, w); print }' > "$TMP/tg.sql"
-  # latest: the stream starts at the end of the error stream, so it does not copy the errors that are already there.
-  if [ "$CMD" = check ]; then echo "  [check] would create or replace stream $TG_STREAM -> topic $TG_TOPIC (filter: $where)"
+  # latest: the stages start at the end of their input, so they do not copy the errors that are already there.
+  if [ "$CMD" = check ]; then
+    echo "  [check] would recreate $TG_IN -> $TG_GROUPS (${GROUP_SECONDS}s windows) -> $TG_GROUPS_S -> $TG_STREAM -> topic $TG_TOPIC (filter: $where)"
   else
-    ksql "$(cat "$TMP/tg.sql")" latest || { echo "  could not create $TG_STREAM: $(jq -r '.message // .' "$TMP/k.json" | head -c 600)" >&2; exit 1; }
-    echo "  stream $TG_STREAM -> topic $TG_TOPIC (filter: $where)"
+    # A windowed table cannot be changed with CREATE OR REPLACE, so the stages are dropped (topics kept) and created again.
+    # Windows still open at this moment are lost: errors of the last TELEGRAM_GROUP_SECONDS are not sent.
+    drop_tg || { echo "  could not drop the old Telegram stages: see above." >&2; exit 1; }
+    ksql "$(cat "$TMP/tg.sql")" latest || { echo "  could not create the Telegram stages: $(jq -r '.message // .' "$TMP/k.json" | head -c 600)" >&2; exit 1; }
+    echo "  $TG_IN -> $TG_GROUPS (${GROUP_SECONDS}s windows) -> $TG_GROUPS_S -> $TG_STREAM -> topic $TG_TOPIC (filter: $where)"
   fi
   # Both plugins write batch.prefix / separator / suffix into the request as they are (they do NOT turn \n into a newline;
   # tested with Aiven): the separator is the two characters \n twice, an empty line inside the JSON string Telegram receives.
@@ -83,7 +116,7 @@ setup|check)
     "topics": $topic,
     "key.converter": "org.apache.kafka.connect.storage.StringConverter",
     "value.converter": "org.apache.kafka.connect.storage.StringConverter",
-    "batch.max.size": "4",
+    "batch.max.size": "3",
     "batch.prefix": ($prefix | rtrimstr("\n")),
     "batch.separator": "\\n\\n",
     "batch.suffix": "\"}",
@@ -136,7 +169,7 @@ setup|check)
     exit 0
   fi
   code=$(req "${CONNECT_AUTH:-}" -o "$TMP/put.json" -w '%{http_code}' -X PUT -H 'Content-Type: application/json' --data @"$TMP/conn.json" "$CONNECT_URL/connectors/$TG_CONNECTOR/config") || code=000
-  case "$code" in 2*) echo "  connector $TG_CONNECTOR created or updated ($PLUGIN HTTP sink, batches of up to 4, starts at the end of $TG_TOPIC)" ;;
+  case "$code" in 2*) echo "  connector $TG_CONNECTOR created or updated ($PLUGIN HTTP sink, batches of up to 3, starts at the end of $TG_TOPIC)" ;;
     *) echo "  FAILED: PUT connector -> HTTP $code $(jq -r '.message // .' "$TMP/put.json" | head -c 600)" >&2; exit 1 ;; esac
   ;;
 status)
@@ -157,13 +190,6 @@ test)
 remove)
   code=$(req "${CONNECT_AUTH:-}" -o /dev/null -w '%{http_code}' -X DELETE "$CONNECT_URL/connectors/$TG_CONNECTOR") || code=000
   case "$code" in 2*) echo "  deleted connector $TG_CONNECTOR" ;; 404) ;; *) echo "  could not delete connector $TG_CONNECTOR (HTTP $code)" >&2 ;; esac
-  if ksql 'SHOW QUERIES;'; then
-    for id in $(jq -r --arg s "$(printf %s "$TG_STREAM" | tr a-z A-Z)" '.[0].queries[]? | select(.sinks | index($s)) | .id' "$TMP/k.json"); do
-      ksql "TERMINATE $id;" && echo "  terminated $id"
-    done
-  fi
-  if ksql "DROP STREAM IF EXISTS $TG_STREAM DELETE TOPIC;" && jq -e '.[0].commandStatus.message // "" | test("dropped")' "$TMP/k.json" >/dev/null; then
-    echo "  dropped $TG_STREAM and topic $TG_TOPIC"
-  fi
+  drop_tg delete || true
   ;;
 esac
